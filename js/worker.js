@@ -1,13 +1,24 @@
 const MAT = { EMPTY: 0, SAND: 1, WATER: 2, WET_SAND: 3 };
 const DENSITY = [0, 4, 1, 4];
 const FRICTION = [1, 0.8, 0.998, 0.6];
-const MAX_WATER = 4;
-const TPS = 60, TICK_MS = 1000 / TPS, MAX_STEPS = 30, SPAWN_PER_UNIT = 5;
+const TPS = 60, TICK_MS = 1000 / TPS, TICK_S = 1 / TPS, MAX_STEPS = 30, SPAWN_PER_UNIT = 5;
 
-// Move a particle diagonally down (side + below). Sand displaces water into
-// the vacated cell; used for piling and downhill flow.
+// --- Fluid model ---------------------------------------------------------
+// Water is an incompressible fluid on a MAC (staggered) grid:
+//   - volume per cell (float, 1.0 = full cell)
+//   - horizontal velocity on vertical faces (uf), vertical on horizontal faces (vf)
+//   - pressure solve enforces zero divergence (projection method, Jos Stam style)
+//   - volumes move across faces, so mass is conserved exactly
+// Hydrostatic pressure, sloshing and pooling all emerge from the solve -
+// no scripted impulses or teleports.
+const GRAVITY = 150;        // cells / s^2
+const MAX_FACE_SPEED = 50;  // cells / s, keeps the sim under the CFL limit
+const PRESSURE_ITERS = 32;  // Jacobi iterations for the pressure projection
+const VOL_MAX = 1.0;
+
+// Diagonal downhill move for granular material (sand / wet sand).
 function tryDiagonalMove(e, t, cx, cy, cIdx, dir, speed) {
-    const W = e.W, H = e.H, g = e.grid, vx = e.vx, vy = e.vy, u = e.upd;
+    const W = e.W, H = e.H, g = e.grid, vx = e.vx, u = e.upd;
     const tCx = cx + dir;
     if (tCx < 0 || tCx >= W || cy + 1 >= H) return false;
     const sIdx = cy * W + tCx, dIdx = sIdx + W;
@@ -16,19 +27,20 @@ function tryDiagonalMove(e, t, cx, cy, cIdx, dir, speed) {
     if (!can(sType) || !can(dType)) return false;
 
     if (t === MAT.SAND && dType === MAT.WATER) {
-        g[dIdx] = MAT.WET_SAND;
-        g[cIdx] = MAT.WATER; vy[cIdx] = -1.5; vx[cIdx] = 0;
-        e.waterVol[cIdx] = e.waterVol[dIdx]; e.waterVol[dIdx] = 0;
+        // Sand sinks into water; displaced water moves up (volume conserved).
+        const displaced = e.vol[dIdx];
+        e.toType(dIdx, MAT.WET_SAND);
+        e.toWater(cIdx, displaced);
+    } else if (dType === MAT.WATER) {
+        // Granular cell displaces water diagonally downward.
+        const displaced = e.vol[dIdx];
+        e.toType(dIdx, t);
+        e.toWater(cIdx, displaced);
     } else {
-        const vol = t === MAT.WATER ? e.waterVol[cIdx] : 0;
-        g[dIdx] = t;
-        if (dType === MAT.WATER) {
-            g[cIdx] = MAT.WATER; vy[cIdx] = -1.5; vx[cIdx] = 0;
-            e.waterVol[cIdx] = e.waterVol[dIdx];
-        } else { g[cIdx] = MAT.EMPTY; vx[cIdx] = 0; vy[cIdx] = 0; }
-        e.waterVol[dIdx] = vol;
-        vx[dIdx] = dir * speed; vy[dIdx] = 0;
+        e.toType(dIdx, t);
+        e.toEmpty(cIdx);
     }
+    vx[dIdx] = dir * speed; e.vy[dIdx] = 0;
     u[dIdx] = 1; u[cIdx] = 1;
     e.addA(dIdx); e.addA(cIdx); e.wake(cIdx);
     return true;
@@ -36,10 +48,10 @@ function tryDiagonalMove(e, t, cx, cy, cIdx, dir, speed) {
 
 // Convert a water/sand contact into wet sand (water is consumed).
 function soakCell(e, waterIdx, sandIdx) {
-    const g = e.grid, vx = e.vx, vy = e.vy, u = e.upd;
-    g[waterIdx] = MAT.EMPTY; g[sandIdx] = MAT.WET_SAND;
-    e.waterVol[waterIdx] = 0; vx[waterIdx] = 0; vy[waterIdx] = 0;
-    u[waterIdx] = 1; u[sandIdx] = 1;
+    e.toEmpty(waterIdx);
+    e.toType(sandIdx, MAT.WET_SAND);
+    e.vx[waterIdx] = 0; e.vy[waterIdx] = 0;
+    e.upd[waterIdx] = 1; e.upd[sandIdx] = 1;
     e.addA(waterIdx); e.addA(sandIdx); e.wake(waterIdx); e.wake(sandIdx);
 }
 
@@ -58,38 +70,22 @@ function tryRoll(e, t, cx, cy, cIdx, dir) {
     const hIdx = cIdx + dir, dIdx = hIdx + W;
     if (g[hIdx] !== MAT.EMPTY || g[dIdx] !== t || Math.random() >= 0.2) return false;
     g[hIdx] = t; g[cIdx] = MAT.EMPTY;
-    if (t === MAT.WATER) {
-        e.waterVol[hIdx] = Math.min(MAX_WATER, e.waterVol[hIdx] + e.waterVol[cIdx]);
-        e.waterVol[cIdx] = 0;
-    }
     vx[hIdx] = dir * 2.5; vy[hIdx] = -0.2;
     u[hIdx] = 1; u[cIdx] = 1; e.addA(hIdx); e.wake(cIdx);
     return true;
-}
-
-// Water slamming into something spreads sideways, capped, scaled by impact.
-function waterImpactSpread(e, cx, cIdx, impactVy, pressure) {
-    const W = e.W, g = e.grid;
-    const spread = Math.min(3.0, impactVy * 0.15);
-    const leftOpen = cx > 0 && g[cIdx - 1] === MAT.EMPTY;
-    const rightOpen = cx < W - 1 && g[cIdx + 1] === MAT.EMPTY;
-    let fx = 0;
-    if (leftOpen) fx -= spread;
-    if (rightOpen) fx += spread;
-    if (fx === 0 && pressure > 0) {
-        if (leftOpen && rightOpen) fx = (Math.random() < 0.5 ? -1 : 1) * pressure * 0.8;
-        else if (leftOpen) fx = -pressure * 0.8;
-        else if (rightOpen) fx = pressure * 0.8;
-    }
-    const fy = impactVy > 6.0 && pressure > 3 && Math.random() < 0.2 ? -impactVy * 0.3 : 0;
-    return { vx: fx, vy: fy };
 }
 
 class PhysicsEngine {
     constructor(w, h) {
         this.W = w; this.H = h;
         this.grid = new Uint8Array(w * h);
-        this.waterVol = new Uint8Array(w * h);
+        this.vol = new Float32Array(w * h);
+        this.uf = new Float32Array((w + 1) * h);
+        this.vf = new Float32Array(w * (h + 1));
+        this.p = new Float32Array(w * h);
+        this.pTmp = new Float32Array(w * h);
+        this.div = new Float32Array(w * h);
+        this.surface = new Uint8Array(w * h);
         this.vx = new Float32Array(w * h);
         this.vy = new Float32Array(w * h);
         this.upd = new Uint8Array(w * h);
@@ -101,14 +97,58 @@ class PhysicsEngine {
         this.paintQ = [];
         this.dMin = h; this.dMax = -1;
         this.tickAlt = false;
-        this.pressureBuf = new Float32Array(w * h);
-        this.neighborBuf = new Int32Array(4);
+        // Fluid bookkeeping: list of water cell indices + position lookup.
+        this.fluidList = new Int32Array(this.maxA);
+        this.fluidPos = new Int32Array(w * h).fill(-1);
+        this.fluidCount = 0;
+    }
+
+    // --- cell type helpers (keep fluidList consistent) ---
+    addFluid(idx) {
+        if (this.fluidPos[idx] < 0) { this.fluidPos[idx] = this.fluidCount; this.fluidList[this.fluidCount++] = idx; }
+    }
+    removeFluid(idx) {
+        const pos = this.fluidPos[idx];
+        if (pos < 0) return;
+        const last = --this.fluidCount;
+        const lastIdx = this.fluidList[last];
+        this.fluidList[pos] = lastIdx;
+        this.fluidPos[lastIdx] = pos;
+        this.fluidPos[idx] = -1;
+    }
+    toWater(idx, volume) {
+        this.vol[idx] = volume;
+        this.grid[idx] = MAT.WATER;
+        this.vx[idx] = 0; this.vy[idx] = 0;
+        this.addFluid(idx);
+        this.addA(idx); this.wake(idx);
+    }
+    toEmpty(idx) {
+        this.grid[idx] = MAT.EMPTY;
+        this.vol[idx] = 0;
+        this.removeFluid(idx);
+        this.addA(idx); this.wake(idx);
+    }
+    toType(idx, mat) {
+        this.grid[idx] = mat;
+        this.vol[idx] = 0;
+        this.vx[idx] = 0; this.vy[idx] = 0;
+        this.removeFluid(idx);
+        this.addA(idx); this.wake(idx);
+    }
+
+    isSolid(x, y) {
+        if (x < 0 || y < 0 || x >= this.W || y >= this.H) return true;
+        const t = this.grid[y * this.W + x];
+        return t === MAT.SAND || t === MAT.WET_SAND;
     }
 
     clear() {
-        this.grid.fill(0); this.waterVol.fill(0); this.vx.fill(0); this.vy.fill(0); this.ep.fill(0);
+        this.grid.fill(0); this.vol.fill(0); this.uf.fill(0); this.vf.fill(0);
+        this.vx.fill(0); this.vy.fill(0); this.ep.fill(0);
         this.epc = this.actC = this.nxtC = 0;
         this.paintQ.length = 0;
+        this.fluidPos.fill(-1); this.fluidCount = 0;
         this.dMin = 0; this.dMax = this.H - 1;
     }
 
@@ -132,100 +172,133 @@ class PhysicsEngine {
         this.nxtC = nc;
     }
 
-    applyCohesion() {
-        const { W, H, grid: g, vx, vy, upd: u } = this;
-        for (let i = 0; i < W * H; i++) {
-            if (g[i] !== MAT.WATER || u[i]) continue;
-            const cx = i % W, cy = (i / W) | 0;
-            const supported = cy + 1 < H && g[i + W] !== MAT.EMPTY;
-            let n = 0, ax = 0, ay = 0;
-            if (cy > 0 && g[i - W] === MAT.WATER) { n++; ax += vx[i - W]; ay += vy[i - W]; }
-            if (cx > 0 && g[i - 1] === MAT.WATER) { n++; ax += vx[i - 1]; ay += vy[i - 1]; }
-            if (cx < W - 1 && g[i + 1] === MAT.WATER) { n++; ax += vx[i + 1]; ay += vy[i + 1]; }
-            if (cy < H - 1 && g[i + W] === MAT.WATER) { n++; ax += vx[i + W]; ay += vy[i + W]; }
-            if (n >= 2 && supported) {
-                vx[i] = vx[i] * 0.3 + (ax / n) * 0.7;
-                vy[i] = vy[i] * 0.3 + (ay / n) * 0.7;
-            } else if (n === 0 && !supported && Math.random() < 0.15) { vx[i] = 0; vy[i] = 0; }
-        }
-    }
+    // --- one incompressible fluid step ---
+    waterStep(dt) {
+        if (this.fluidCount === 0) return;
+        const W = this.W, H = this.H, g = this.grid;
+        const list = this.fluidList, n = this.fluidCount;
 
-    applyBulkFlow() {
-        const { W, H, grid: g, vx, vy, upd: u } = this;
-        const pressure = this.pressureBuf;
-        pressure.fill(0);
-        for (let y = H - 1; y >= 0; y--) {
-            for (let x = 0; x < W; x++) {
-                const i = y * W + x;
-                if (g[i] !== MAT.WATER) continue;
-                pressure[i] = 1.0 + (y + 1 < H && g[i + W] === MAT.WATER ? pressure[i + W] * 0.8 : 0);
+        // Gravity: one body-force impulse per face bordering fluid, and
+        // never through a wall (walls are handled by the pressure solve).
+        for (let k = 0; k < n; k++) {
+            const i = list[k], x = i % W, y = (i / W) | 0;
+            if (y + 1 < H && !this.isSolid(x, y + 1)) this.vf[(y + 1) * W + x] += GRAVITY * dt;
+            else this.vf[(y + 1) * W + x] = 0;
+            if (y > 0 && g[i - W] !== MAT.WATER) {
+                if (!this.isSolid(x, y - 1)) this.vf[y * W + x] += GRAVITY * dt;
+                else this.vf[y * W + x] = 0;
+            } else if (y === 0) this.vf[y * W + x] = 0;
+        }
+
+        // Divergence + free-surface detection (surface = fluid next to empty).
+        for (let k = 0; k < n; k++) {
+            const i = list[k], x = i % W, y = (i / W) | 0;
+            const uL = this.uf[y * (W + 1) + x], uR = this.uf[y * (W + 1) + x + 1];
+            const vT = this.vf[y * W + x], vB = this.vf[(y + 1) * W + x];
+            this.div[i] = (uR - uL) + (vB - vT);
+            let s = 0;
+            if (x === 0 || g[i - 1] === MAT.EMPTY) s = 1;
+            else if (x === W - 1 || g[i + 1] === MAT.EMPTY) s = 1;
+            else if (y === 0 || g[i - W] === MAT.EMPTY) s = 1;
+            else if (y === H - 1 || g[i + W] === MAT.EMPTY) s = 1;
+            this.surface[i] = s;
+            this.p[i] = 0;
+        }
+
+        // Pressure projection (Jacobi). Free surface pins p = 0 (atmospheric).
+        let p = this.p, pTmp = this.pTmp;
+        for (let iter = 0; iter < PRESSURE_ITERS; iter++) {
+            for (let k = 0; k < n; k++) {
+                const i = list[k];
+                if (this.surface[i]) { pTmp[i] = 0; continue; }
+                const x = i % W, y = (i / W) | 0;
+                const pv = idx => (g[idx] === MAT.WATER ? p[idx] : 0); // empty cells are free surface, p = 0
+                let sum = 0, count = 0;
+                if (x > 0 && !this.isSolid(x - 1, y)) { sum += pv(i - 1); count++; }
+                if (x < W - 1 && !this.isSolid(x + 1, y)) { sum += pv(i + 1); count++; }
+                if (y > 0 && !this.isSolid(x, y - 1)) { sum += pv(i - W); count++; }
+                if (y < H - 1 && !this.isSolid(x, y + 1)) { sum += pv(i + W); count++; }
+                pTmp[i] = count > 0 ? (sum - this.div[i]) / count : 0;
+            }
+            const tmp = p; p = pTmp; pTmp = tmp;
+        }
+        const pressure = p;
+
+        // Subtract pressure gradient; zero out flow through solids.
+        const clampFace = v => v > MAX_FACE_SPEED ? MAX_FACE_SPEED : v < -MAX_FACE_SPEED ? -MAX_FACE_SPEED : v;
+        for (let k = 0; k < n; k++) {
+            const i = list[k], x = i % W, y = (i / W) | 0;
+            // Right face (always processed here, covers faces between two fluids).
+            if (this.isSolid(x + 1, y) || this.isSolid(x, y)) this.uf[y * (W + 1) + x + 1] = 0;
+            else {
+                const pL = g[i] === MAT.WATER ? pressure[i] : 0;
+                const pR = x + 1 < W && g[i + 1] === MAT.WATER ? pressure[i + 1] : 0;
+                this.uf[y * (W + 1) + x + 1] = clampFace(this.uf[y * (W + 1) + x + 1] - (pR - pL));
+            }
+            // Bottom face.
+            if (this.isSolid(x, y + 1) || this.isSolid(x, y)) this.vf[(y + 1) * W + x] = 0;
+            else {
+                const pT = pressure[i];
+                const pB = y + 1 < H && g[i + W] === MAT.WATER ? pressure[i + W] : 0;
+                this.vf[(y + 1) * W + x] = clampFace(this.vf[(y + 1) * W + x] - (pB - pT));
+            }
+            // Left face only if the left neighbor isn't fluid (otherwise the
+            // owner of that face already handled it).
+            if (x > 0 && g[i - 1] !== MAT.WATER) {
+                if (this.isSolid(x - 1, y)) this.uf[y * (W + 1) + x] = 0;
+                else this.uf[y * (W + 1) + x] = clampFace(this.uf[y * (W + 1) + x] - (pressure[i] - 0));
+            }
+            // Top face: boundary wall, or free-surface side (face between
+            // two fluid cells is handled by the upper cell's bottom face).
+            if (y === 0) this.vf[y * W + x] = 0;
+            else if (g[i - W] !== MAT.WATER) {
+                if (this.isSolid(x, y - 1)) this.vf[y * W + x] = 0;
+                else this.vf[y * W + x] = clampFace(this.vf[y * W + x] - pressure[i]);
             }
         }
-        for (let y = 0; y < H; y++) {
-            for (let x = 0; x < W; x++) {
-                const i = y * W + x;
-                if (g[i] !== MAT.WATER || u[i] || pressure[i] < 1.5) continue;
-                let bestDir = 0, bestP = 0;
-                const scan = dir => {
-                    let p = 0;
-                    for (let dx = 1; dx < 8; dx++) {
-                        const tx = x + dir * dx;
-                        if (tx < 0 || tx >= W) break;
-                        const ci = y * W + tx;
-                        if (g[ci] === MAT.WATER) p += pressure[ci] * 0.7;
-                        else if (g[ci] === MAT.EMPTY) p += 0.5;
-                        else break;
-                    }
-                    return p;
-                };
-                if (x > 0 && g[i - 1] === MAT.EMPTY) { const p = scan(-1); if (p > bestP) { bestP = p; bestDir = -1; } }
-                if (x < W - 1 && g[i + 1] === MAT.EMPTY) { const p = scan(1); if (p > bestP) { bestP = p; bestDir = 1; } }
-                if (y + 1 < H && g[i + W] === MAT.EMPTY) { const p = pressure[i] * 1.5; if (p > bestP) { bestP = p; bestDir = 0; } }
-                if (bestP <= 2.0) continue;
 
-                const vol = this.waterVol[i];
-                if (bestDir === 0) {
-                    g[i + W] = MAT.WATER; g[i] = MAT.EMPTY;
-                    this.waterVol[i + W] = vol; this.waterVol[i] = 0;
-                    vx[i + W] = 0; vy[i + W] = 6.0 + bestP * 0.4;
-                    u[i + W] = 1; u[i] = 1; this.addA(i + W); this.wake(i);
-                } else {
-                    const target = bestDir < 0 ? i - 1 : i + 1;
-                    g[target] = MAT.WATER; g[i] = MAT.EMPTY;
-                    this.waterVol[target] = vol; this.waterVol[i] = 0;
-                    vx[target] = bestDir * (4.0 + bestP * 0.6); vy[target] = 0;
-                    u[target] = 1; u[i] = 1; this.addA(target); this.wake(i);
-                }
+        // Advect volumes across faces (exact mass transfer).
+        const move = (src, dst, amount) => {
+            if (src < 0 || dst < 0 || dst >= W * H || src >= W * H) return;
+            if (g[src] !== MAT.WATER) return;
+            const dt_ = g[dst];
+            if (dt_ !== MAT.WATER && dt_ !== MAT.EMPTY) return; // solid blocks
+            const amt = Math.min(amount, this.vol[src], VOL_MAX - this.vol[dst]);
+            if (amt <= 0) return;
+            this.vol[src] -= amt;
+            this.vol[dst] += amt;
+            if (this.vol[src] <= 0) this.toEmpty(src);
+            if (dt_ === MAT.EMPTY && this.vol[dst] > 0) { g[dst] = MAT.WATER; this.addFluid(dst); }
+            this.addA(src); this.addA(dst); this.wake(src); this.wake(dst);
+        };
+
+        for (let k = 0; k < n; k++) {
+            const i = list[k], x = i % W, y = (i / W) | 0;
+            // Right face (between i and i+1) handles both flow directions.
+            let q = this.uf[y * (W + 1) + x + 1] * dt;
+            if (q > 0) move(i, i + 1, q); else if (q < 0 && x + 1 < W) move(i + 1, i, -q);
+            // Bottom face (between i and i+W).
+            q = this.vf[(y + 1) * W + x] * dt;
+            if (q > 0) move(i, i + W, q); else if (q < 0 && y + 1 < H) move(i + W, i, -q);
+            // Left face, only when left neighbor isn't fluid.
+            if (x > 0 && g[i - 1] !== MAT.WATER) {
+                q = this.uf[y * (W + 1) + x] * dt;
+                if (q < 0) move(i, i - 1, -q); // outflow into empty/solid
+            }
+            // Top face, only when cell above isn't fluid.
+            if (y > 0 && g[i - W] !== MAT.WATER) {
+                q = this.vf[y * W + x] * dt;
+                if (q < 0) move(i, i - W, -q); // upward outflow into empty
             }
         }
-    }
 
-    // Distribute excess water volume to under-full neighbors.
-    equalizePressure() {
-        const { W, H, grid: g, waterVol: wv, vx, vy, upd: u } = this;
-        for (let y = 0; y < H; y++) {
-            for (let x = 0; x < W; x++) {
-                const i = y * W + x;
-                if (g[i] !== MAT.WATER || u[i]) continue;
-                const vol = wv[i];
-                if (vol <= 1) continue;
-                const nb = this.neighborBuf;
-                let nCount = 0, total = vol;
-                if (x > 0 && g[i - 1] === MAT.WATER) { nb[nCount++] = i - 1; total += wv[i - 1]; }
-                if (x < W - 1 && g[i + 1] === MAT.WATER) { nb[nCount++] = i + 1; total += wv[i + 1]; }
-                if (y > 0 && g[i - W] === MAT.WATER) { nb[nCount++] = i - W; total += wv[i - W]; }
-                if (y < H - 1 && g[i + W] === MAT.WATER) { nb[nCount++] = i + W; total += wv[i + W]; }
-                if (nCount === 0) continue;
-                const avg = total / (nCount + 1);
-                if (vol <= avg + 0.5) continue;
-                const give = Math.min(vol - 1, (vol - avg) * 0.4);
-                let remaining = give;
-                for (let k = 0; k < nCount; k++) {
-                    const free = MAX_WATER - wv[nb[k]];
-                    if (free > 0) { const take = Math.min(remaining, free); wv[nb[k]] += take; remaining -= take; }
-                }
-                wv[i] -= give - remaining;
-                vx[i] *= 0.5; vy[i] *= 0.5;
+        // Water slowly wets dry sand it touches (capillary action).
+        for (let k = 0; k < n; k++) {
+            const i = list[k];
+            if (g[i] !== MAT.WATER) continue; // may have emptied during advection
+            if (Math.random() < 0.04) {
+                const x = i % W, y = (i / W) | 0;
+                soakAdjacentSand(this, i, x, y);
             }
         }
     }
@@ -248,14 +321,11 @@ class PhysicsEngine {
                         if (ny >= this.H) break;
                         const idx = ny * this.W + startX + c;
                         if (this.grid[idx] === MAT.EMPTY) {
-                            this.grid[idx] = mat;
-                            this.vx[idx] = 0; this.vy[idx] = 0;
-                            if (mat === MAT.WATER) this.waterVol[idx] = MAX_WATER;
-                            this.addA(idx); this.wake(idx);
+                            if (mat === MAT.WATER) this.toWater(idx, VOL_MAX);
+                            else this.toType(idx, mat);
                             spawned++;
-                        } else if (mat === MAT.WATER && this.grid[idx] === MAT.WATER && this.waterVol[idx] < MAX_WATER) {
-                            this.waterVol[idx] = MAX_WATER;
-                            this.addA(idx);
+                        } else if (mat === MAT.WATER && this.grid[idx] === MAT.WATER && this.vol[idx] < VOL_MAX) {
+                            this.vol[idx] = VOL_MAX;
                             spawned++;
                         }
                     }
@@ -271,9 +341,8 @@ class PhysicsEngine {
         this.nxtL = tL;
         this.actC = this.nxtC; this.nxtC = 0; this.epc++;
         this.applyPaints();
-        this.applyBulkFlow();
-        this.applyCohesion();
-        this.equalizePressure();
+
+        this.waterStep(TICK_S);
 
         const u = this.upd, actL = this.actL, actC = this.actC, W = this.W;
         let dMin = this.dMin, dMax = this.dMax;
@@ -295,23 +364,13 @@ class PhysicsEngine {
     proc(idx, depth) {
         const { W, H, grid: g, vx, vy, upd: u } = this;
         const x = idx % W, y = (idx / W) | 0, t = g[idx];
-        if (t === MAT.EMPTY) return;
+        if (t === MAT.EMPTY || t === MAT.WATER) return;
         u[idx] = 1;
 
-        // Water deep under more water has extra soaking power.
-        let pressure = 0;
-        if (t === MAT.WATER) {
-            for (let py = y - 1; py >= 0; py--) {
-                if (g[py * W + x] === MAT.WATER) pressure++;
-                else break;
-            }
-            if (Math.random() < 0.05 + pressure * 0.05 && soakAdjacentSand(this, idx, x, y)) return;
-        }
-
         let vxc = vx[idx];
-        let vyc = vy[idx] + (t === MAT.WATER ? 1.8 : 1.2);
+        let vyc = vy[idx] + (t === MAT.WET_SAND ? 1.35 : 1.2); // wet sand is heavier
         if (y + 1 >= H || g[idx + W] !== MAT.EMPTY) {
-            vxc *= t === MAT.WATER ? 0.975 : FRICTION[t];
+            vxc *= FRICTION[t];
             if (Math.abs(vxc) < 0.1) vxc = 0;
         }
 
@@ -336,39 +395,30 @@ class PhysicsEngine {
             const nIdx = ny * W + nx, nt = g[nIdx];
 
             if (nt === MAT.EMPTY) {
-                g[nIdx] = t; g[cIdx] = MAT.EMPTY; u[nIdx] = 1; u[cIdx] = 1;
-                if (t === MAT.WATER) { this.waterVol[nIdx] = this.waterVol[cIdx]; this.waterVol[cIdx] = 0; }
+                g[nIdx] = t; g[cIdx] = MAT.EMPTY;
+                this.addA(cIdx);
+                u[nIdx] = 1; u[cIdx] = 1;
                 cx = nx; cy = ny; cIdx = nIdx; moved = true;
             } else if (DENSITY[t] > DENSITY[nt]) {
                 if (t === MAT.SAND && nt === MAT.WATER) {
-                    g[nIdx] = MAT.WET_SAND;
-                    g[cIdx] = MAT.WATER;
-                    this.waterVol[cIdx] = this.waterVol[nIdx]; this.waterVol[nIdx] = 0;
-                    vy[cIdx] = -1.5; vx[cIdx] = 0;
+                    // Sand displaces water: water volume moves into the vacated cell.
+                    const displaced = this.vol[nIdx];
+                    this.toType(nIdx, MAT.WET_SAND);
+                    this.toWater(cIdx, displaced);
                     u[nIdx] = 1; u[cIdx] = 1; this.addA(nIdx); this.addA(cIdx); this.wake(nIdx); this.wake(cIdx);
                     return;
                 }
-                // Swap with lighter material (e.g. sand sinking through water).
+                // Swap with lighter material (e.g. sand through water).
                 g[cIdx] = nt; g[nIdx] = t;
+                if (nt === MAT.WATER) {
+                    this.vol[cIdx] = this.vol[nIdx]; this.vol[nIdx] = 0;
+                    this.addFluid(cIdx); this.removeFluid(nIdx);
+                }
                 const tvx = vx[nIdx], tvy = vy[nIdx];
                 vx[nIdx] = finalVx * 0.5; vy[nIdx] = finalVy * 0.5;
                 vx[cIdx] = tvx * 0.8; vy[cIdx] = tvy * 0.8 - 1.5;
-                if (t === MAT.WATER || nt === MAT.WATER) {
-                    const tv = this.waterVol[cIdx]; this.waterVol[cIdx] = this.waterVol[nIdx]; this.waterVol[nIdx] = tv;
-                }
                 u[nIdx] = 1; u[cIdx] = 1; this.addA(nIdx); this.addA(cIdx); this.wake(nIdx); this.wake(cIdx);
                 return;
-            } else if (nt === MAT.WATER && t === MAT.WATER) {
-                // Merge water cells, filling the destination first.
-                const combined = this.waterVol[cIdx] + this.waterVol[nIdx];
-                if (combined <= MAX_WATER) { this.waterVol[nIdx] = combined; this.waterVol[cIdx] = 0; g[nIdx] = MAT.WATER; g[cIdx] = MAT.EMPTY; }
-                else { this.waterVol[nIdx] = MAX_WATER; this.waterVol[cIdx] = combined - MAX_WATER; }
-                vx[nIdx] = (vx[nIdx] + finalVx) * 0.75;
-                vy[nIdx] = (vy[nIdx] + finalVy) * 0.75;
-                finalVx *= 0.25; finalVy *= 0.25;
-                vx[cIdx] = finalVx; vy[cIdx] = finalVy;
-                u[nIdx] = 1; u[cIdx] = 1; this.addA(nIdx); this.addA(cIdx);
-                break;
             } else if (nt === t) {
                 if (ny + 1 < H && g[nIdx + W] === MAT.EMPTY) {
                     if (depth < 4) {
@@ -379,29 +429,17 @@ class PhysicsEngine {
                     } else { finalVx = 0; finalVy = 0; break; }
                 } else if (sy > 0) {
                     finalVy = 0;
-                    if (t === MAT.WATER) {
-                        const impact = waterImpactSpread(this, cx, cIdx, vyc, pressure);
-                        finalVx += impact.vx; finalVy = impact.vy;
-                    } else {
-                        vy[nIdx] += vyc * 0.1;
-                        vx[nIdx] += vxc * 0.1;
-                        u[nIdx] = 1; this.addA(nIdx);
-                        finalVx = 0;
-                    }
+                    vy[nIdx] += vyc * 0.1;
+                    vx[nIdx] += vxc * 0.1;
+                    u[nIdx] = 1; this.addA(nIdx);
+                    finalVx = 0;
                     break;
                 } else { finalVx *= -0.1; finalVy *= -0.1; break; }
-            } else if (t === MAT.WATER && nt === MAT.SAND) {
-                if (Math.random() < 0.1) { soakCell(this, cIdx, nIdx); return; }
             } else {
                 if (sy > 0) {
                     finalVy = 0;
-                    if (t === MAT.WATER) {
-                        const impact = waterImpactSpread(this, cx, cIdx, vyc, pressure);
-                        finalVx += impact.vx; finalVy = impact.vy;
-                    } else {
-                        const sDir = finalVx > 0.1 ? 1 : finalVx < -0.1 ? -1 : (Math.random() < 0.5 ? 1 : -1);
-                        if (tryDiagonalMove(this, t, cx, cy, cIdx, sDir, 3.0)) { cx += sDir; cy++; cIdx += W + sDir; moved = true; }
-                    }
+                    const sDir = finalVx > 0.1 ? 1 : finalVx < -0.1 ? -1 : (Math.random() < 0.5 ? 1 : -1);
+                    if (tryDiagonalMove(this, t, cx, cy, cIdx, sDir, 3.0)) { cx += sDir; cy++; cIdx += W + sDir; moved = true; }
                     break;
                 }
                 finalVx *= -0.1; finalVy *= -0.1; break;
@@ -413,99 +451,59 @@ class PhysicsEngine {
         if (moved && (Math.abs(finalVx) >= 1.0 || Math.abs(finalVy) >= 1.0)) { this.addA(cIdx); return; }
 
         let rMoved = false;
-        if (t !== MAT.WATER) {
-            if (cy + 1 < H) {
-                const bIdx = cIdx + W, bType = g[bIdx];
-                if (bType === MAT.EMPTY || (bType === MAT.WATER && DENSITY[t] > DENSITY[MAT.WATER])) {
-                    g[bIdx] = t; g[cIdx] = bType;
-                    if (bType === MAT.WATER) {
-                        const tv = this.waterVol[bIdx]; this.waterVol[bIdx] = this.waterVol[cIdx]; this.waterVol[cIdx] = tv;
-                    }
-                    vy[bIdx] = vy[cIdx] + 1.2; vx[bIdx] = vx[cIdx];
-                    vx[cIdx] = 0; vy[cIdx] = bType === MAT.WATER ? -1.0 : 0;
-                    u[bIdx] = 1; u[cIdx] = 1; this.addA(bIdx); this.wake(cIdx);
-                    cIdx = bIdx; cy++; rMoved = true;
+        if (cy + 1 < H) {
+            const bIdx = cIdx + W, bType = g[bIdx];
+            if (bType === MAT.EMPTY || (bType === MAT.WATER && DENSITY[t] > DENSITY[MAT.WATER])) {
+                if (bType === MAT.WATER) {
+                    const displaced = this.vol[bIdx];
+                    this.toType(bIdx, t);
+                    this.toWater(cIdx, displaced);
+                } else {
+                    g[bIdx] = t; g[cIdx] = MAT.EMPTY;
                 }
-            }
-            if (!rMoved) {
-                const d = Math.random() < 0.5 ? 1 : -1;
-                if (tryDiagonalMove(this, t, cx, cy, cIdx, d, 1.5)) { cx += d; cy++; cIdx += W + d; rMoved = true; }
-                else if (tryDiagonalMove(this, t, cx, cy, cIdx, -d, 1.5)) { cx -= d; cy++; cIdx += W - d; rMoved = true; }
-
-                if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.5) {
-                    const rollD = Math.random() < 0.5 ? 1 : -1;
-                    if (tryRoll(this, t, cx, cy, cIdx, rollD)) { cx += rollD; cIdx += rollD; rMoved = true; }
-                    else if (tryRoll(this, t, cx, cy, cIdx, -rollD)) { cx -= rollD; cIdx -= rollD; rMoved = true; }
-                }
-                // Rarely topple over a ledge of identical material.
-                if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.1 && Math.random() < 0.02) {
-                    const rollDir = Math.random() < 0.5 ? 1 : -1;
-                    if (cx + rollDir >= 0 && cx + rollDir < W) {
-                        const sIdx = cIdx + rollDir, dIdx = cIdx + W + rollDir;
-                        if (g[sIdx] === MAT.EMPTY && g[dIdx] === MAT.EMPTY) {
-                            g[dIdx] = t; g[cIdx] = MAT.EMPTY;
-                            vx[dIdx] = rollDir * 2.5; vy[dIdx] = 1.0;
-                            u[dIdx] = 1; u[cIdx] = 1; this.addA(dIdx); this.wake(cIdx);
-                            cIdx = dIdx; cx += rollDir; cy++; rMoved = true;
-                        }
-                    }
-                }
-                // Rarely slide a pair of stacked grains sideways off a ledge.
-                if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.5) {
-                    const dir = Math.random() < 0.5 ? 1 : -1;
-                    if (cx + dir >= 0 && cx + dir < W) {
-                        const s1 = cIdx + dir, d1 = s1 + W;
-                        if (g[s1] === t && g[d1] === MAT.EMPTY && Math.random() < 0.05) {
-                            g[s1] = t; g[d1] = t; g[cIdx] = MAT.EMPTY;
-                            vx[s1] = 0; vy[s1] = 0;
-                            vx[d1] = dir * 2.5; vy[d1] = 1.5;
-                            vx[cIdx] = 0; vy[cIdx] = 0;
-                            u[s1] = 1; u[d1] = 1; u[cIdx] = 1;
-                            this.addA(s1); this.addA(d1); this.addA(cIdx); this.wake(cIdx);
-                            cIdx = s1; cx += dir; rMoved = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Water resting behavior: fall, flow downhill, soak sand, or siphon.
-            if (cy + 1 < H && g[cIdx + W] === MAT.EMPTY) {
-                const bIdx = cIdx + W;
-                g[bIdx] = t; g[cIdx] = MAT.EMPTY;
-                this.waterVol[bIdx] = this.waterVol[cIdx]; this.waterVol[cIdx] = 0;
-                vy[bIdx] = vy[cIdx] + 1.2; vx[bIdx] = vx[cIdx]; vx[cIdx] = 0; vy[cIdx] = 0;
+                vy[bIdx] = vy[cIdx] + 1.2; vx[bIdx] = vx[cIdx];
+                vx[cIdx] = 0; vy[cIdx] = bType === MAT.WATER ? -1.0 : 0;
                 u[bIdx] = 1; u[cIdx] = 1; this.addA(bIdx); this.wake(cIdx);
                 cIdx = bIdx; cy++; rMoved = true;
             }
-            if (!rMoved) {
-                const d = Math.random() < 0.5 ? 1 : -1;
-                if (tryDiagonalMove(this, t, cx, cy, cIdx, d, 6.0)) { cx += d; cy++; cIdx += W + d; rMoved = true; }
-                else if (tryDiagonalMove(this, t, cx, cy, cIdx, -d, 6.0)) { cx -= d; cy++; cIdx += W - d; rMoved = true; }
-                else {
-                    const touchingSand = this.touchesMaterial(cx, cy, cIdx, MAT.SAND);
-                    const touchingWetSand = this.touchesMaterial(cx, cy, cIdx, MAT.WET_SAND);
+        }
+        if (!rMoved) {
+            const d = Math.random() < 0.5 ? 1 : -1;
+            if (tryDiagonalMove(this, t, cx, cy, cIdx, d, 1.5)) { cx += d; cy++; cIdx += W + d; rMoved = true; }
+            else if (tryDiagonalMove(this, t, cx, cy, cIdx, -d, 1.5)) { cx -= d; cy++; cIdx += W - d; rMoved = true; }
 
-                    if (touchingSand && Math.random() < 0.1 && soakAdjacentSand(this, cIdx, cx, cy)) return;
-                    // Wick water through connected wet sand into dry sand.
-                    if (touchingWetSand && Math.random() < 0.35 && this.wickWater(cx, cy, cIdx)) return;
-                    // Siphon a column of water toward the nearest open side,
-                    // preferring the side with a drop below it.
-                    const flow = this.findFlowTarget(cx, cy, cIdx);
-                    if (flow) {
-                        const { dir, dist, targetIdx, speed, drop } = flow;
-                        g[targetIdx] = MAT.WATER; g[cIdx] = MAT.EMPTY;
-                        this.waterVol[targetIdx] = this.waterVol[cIdx]; this.waterVol[cIdx] = 0;
-                        vx[targetIdx] = dir * speed; vy[targetIdx] = drop ? 5.0 : 0;
+            if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.5) {
+                const rollD = Math.random() < 0.5 ? 1 : -1;
+                if (tryRoll(this, t, cx, cy, cIdx, rollD)) { cx += rollD; cIdx += rollD; rMoved = true; }
+                else if (tryRoll(this, t, cx, cy, cIdx, -rollD)) { cx -= rollD; cIdx -= rollD; rMoved = true; }
+            }
+            // Rarely topple over a ledge of identical material.
+            if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.1 && Math.random() < 0.02) {
+                const rollDir = Math.random() < 0.5 ? 1 : -1;
+                if (cx + rollDir >= 0 && cx + rollDir < W) {
+                    const sIdx = cIdx + rollDir, dIdx = cIdx + W + rollDir;
+                    if (g[sIdx] === MAT.EMPTY && g[dIdx] === MAT.EMPTY) {
+                        g[dIdx] = t; g[cIdx] = MAT.EMPTY;
+                        vx[dIdx] = rollDir * 2.5; vy[dIdx] = 1.0;
+                        u[dIdx] = 1; u[cIdx] = 1; this.addA(dIdx); this.wake(cIdx);
+                        cIdx = dIdx; cx += rollDir; cy++; rMoved = true;
+                    }
+                }
+            }
+            // Rarely slide a pair of stacked grains sideways off a ledge.
+            if (!rMoved && cy + 1 < H && g[cIdx + W] === t && Math.abs(vx[cIdx]) < 0.5) {
+                const dir = Math.random() < 0.5 ? 1 : -1;
+                if (cx + dir >= 0 && cx + dir < W) {
+                    const s1 = cIdx + dir, d1 = s1 + W;
+                    if (g[s1] === t && g[d1] === MAT.EMPTY && Math.random() < 0.05) {
+                        g[s1] = t; g[d1] = t; g[cIdx] = MAT.EMPTY;
+                        vx[s1] = 0; vy[s1] = 0;
+                        vx[d1] = dir * 2.5; vy[d1] = 1.5;
                         vx[cIdx] = 0; vy[cIdx] = 0;
-                        u[targetIdx] = 1; u[cIdx] = 1; this.addA(targetIdx); this.addA(cIdx); this.wake(cIdx);
-                        for (let py = cy - 1; py >= 0; py--) {
-                            const upI = py * W + cx;
-                            if (g[upI] !== MAT.WATER) break;
-                            vx[upI] = dir * speed * 0.8; vy[upI] = 5.0;
-                            u[upI] = 1; this.addA(upI);
-                        }
-                        cIdx = targetIdx; cx += dir * dist; rMoved = true;
-                    } else if (touchingSand || touchingWetSand) { this.addA(cIdx); return; }
+                        u[s1] = 1; u[d1] = 1; u[cIdx] = 1;
+                        this.addA(s1); this.addA(d1); this.addA(cIdx); this.wake(cIdx);
+                        cIdx = s1; cx += dir; rMoved = true;
+                    }
                 }
             }
         }
@@ -519,54 +517,6 @@ class PhysicsEngine {
         this.addA(cIdx);
     }
 
-    touchesMaterial(cx, cy, cIdx, mat) {
-        const { W, H, grid: g } = this;
-        return (cy + 1 < H && g[cIdx + W] === mat) || (cy > 0 && g[cIdx - W] === mat)
-            || (cx > 0 && g[cIdx - 1] === mat) || (cx < W - 1 && g[cIdx + 1] === mat);
-    }
-
-    // Random-walk through connected wet sand; soak chance falls with distance.
-    wickWater(cx, cy, cIdx) {
-        const { W, H, grid: g } = this;
-        const maxSteps = 30;
-        let wx = cx, wy = cy;
-        for (let s = 1; s <= maxSteps; s++) {
-            const r = Math.random();
-            let dx = 0, dy = 0;
-            if (r < 0.7) dy = 1; else if (r < 0.85) dx = 1; else dx = -1;
-            const nx = wx + dx, ny = wy + dy;
-            if (nx < 0 || nx >= W || ny < 0 || ny >= H) break;
-            const nIdx = ny * W + nx;
-            if (g[nIdx] === MAT.WET_SAND) { wx = nx; wy = ny; continue; }
-            if (g[nIdx] !== MAT.SAND) break;
-            const progress = (s - 1) / (maxSteps - 1);
-            if (Math.random() < Math.pow(1.0 - progress, 3)) { soakCell(this, cIdx, nIdx); return true; }
-            break;
-        }
-        return false;
-    }
-
-    // Scan up to 60px in each direction for open flow; prefers the side with
-    // a drop below, then the nearer side.
-    findFlowTarget(cx, cy, cIdx) {
-        const { W, H, grid: g } = this;
-        const scan = dir => {
-            for (let i = 1; i <= 60; i++) {
-                const tx = cx + dir * i;
-                if (tx < 0 || tx >= W) return null;
-                const tIdx = cy * W + tx;
-                if (g[tIdx] === MAT.SAND || g[tIdx] === MAT.WET_SAND) return null;
-                if (g[tIdx] === MAT.EMPTY) return { dir, dist: i, targetIdx: tIdx, drop: cy + 1 < H && g[tIdx + W] === MAT.EMPTY };
-            }
-            return null;
-        };
-        const left = scan(-1), right = scan(1);
-        if (!left && !right) return null;
-        let chosen;
-        if (left && right) chosen = left.drop !== right.drop ? (left.drop ? left : right) : (left.dist <= right.dist ? left : right);
-        else chosen = left || right;
-        return { ...chosen, speed: chosen.drop ? 18.0 : 10.0 };
-    }
 }
 
 let engine = null;
