@@ -2,9 +2,10 @@ const MAT = { EMPTY: 0, SAND: 1, WATER: 2, WET_SAND: 3 };
 
 const TPS = 60;
 const TICK_MS = 1000 / TPS;
+// Each size unit spawns this many cells (matches "Spawn: N * 5" in main.js stats).
 const SPAWN_PER_UNIT = 5;
 
-// --- Fast xorshift RNG (faster than Math.random in the hot path) ---
+// --- Fast xorshift RNG ---
 let rngSeed = 0x243f6a88;
 function frand() {
     rngSeed ^= rngSeed << 13;
@@ -18,11 +19,11 @@ class PhysicsEngine {
         this.W = w; this.H = h;
         const n = w * h;
         this.grid = new Uint8Array(n);
-        this.upd = new Uint8Array(n);       // processed-this-tick marker
+        this.upd = new Uint8Array(n);
         this.maxA = n;
-        this.actL = new Int32Array(n);      // active cells this tick
-        this.nxtL = new Int32Array(n);      // active cells next tick
-        this.ep = new Uint32Array(n);       // generation stamp for dedup
+        this.actL = new Int32Array(n);
+        this.nxtL = new Int32Array(n);
+        this.ep = new Uint32Array(n);
         this.epc = 0; this.actC = 0; this.nxtC = 0;
         this.paintQ = [];
         this.dMin = h; this.dMax = -1;
@@ -40,7 +41,6 @@ class PhysicsEngine {
         }
     }
 
-    // Wake the 8 neighbours of i so they're reprocessed next tick.
     wake(i) {
         const W = this.W, H = this.H, ep = this.ep, epc = this.epc, nxtL = this.nxtL;
         let nc = this.nxtC;
@@ -102,7 +102,6 @@ class PhysicsEngine {
         const actL = this.actL, actC = this.actC;
         let dMin = this.dMin, dMax = this.dMax;
 
-        // Unmark + track bounds
         if (this.alt) {
             for (let i = 0; i < actC; i++) { const idx = actL[i]; u[idx] = 0; const y = (idx / W) | 0; if (y < dMin) dMin = y; if (y > dMax) dMax = y; }
             for (let i = 0; i < actC; i++) { const idx = actL[i]; if (!u[idx]) this.step(idx); }
@@ -116,16 +115,19 @@ class PhysicsEngine {
 
     step(idx) {
         const t = this.grid[idx];
-        if (t === MAT.EMPTY || t === MAT.WATER) { this.stepWater(idx); return; }
-        this.stepGrain(idx);
+        if (t === MAT.EMPTY) return;
+        this.upd[idx] = 1;
+        if (t === MAT.WATER) this.stepWater(idx);
+        else this.stepGrain(idx);
     }
 
+    /* ---------------- WATER ---------------- */
+    // Water falls down, spreads sideways when blocked, flows downhill diagonally,
+    // soaks into sand. Creates natural pools and streams.
     stepWater(idx) {
         const W = this.W, H = this.H, g = this.grid, u = this.upd;
         const x = idx % W, y = (idx / W) | 0;
         const below = y + 1 < H ? idx + W : -1;
-
-        u[idx] = 1;
 
         // 1. Fall down into empty.
         if (below >= 0 && g[below] === MAT.EMPTY) {
@@ -134,49 +136,68 @@ class PhysicsEngine {
             this.addA(below); this.addA(idx);
             return;
         }
-        // 2. Blocked below -> spread sideways into empty (random order).
-        if (frand() < 0.5) {
-            if (x > 0 && g[idx - 1] === MAT.EMPTY) {
-                g[idx - 1] = MAT.WATER; g[idx] = MAT.EMPTY;
-                u[idx - 1] = 1; u[idx] = 1;
-                this.addA(idx - 1); this.addA(idx);
-                return;
-            }
-            if (x < W - 1 && g[idx + 1] === MAT.EMPTY) {
-                g[idx + 1] = MAT.WATER; g[idx] = MAT.EMPTY;
-                u[idx + 1] = 1; u[idx] = 1;
-                this.addA(idx + 1); this.addA(idx);
-                return;
-            }
-        } else {
-            if (x < W - 1 && g[idx + 1] === MAT.EMPTY) {
-                g[idx + 1] = MAT.WATER; g[idx] = MAT.EMPTY;
-                u[idx + 1] = 1; u[idx] = 1;
-                this.addA(idx + 1); this.addA(idx);
-                return;
-            }
-            if (x > 0 && g[idx - 1] === MAT.EMPTY) {
-                g[idx - 1] = MAT.WATER; g[idx] = MAT.EMPTY;
-                u[idx - 1] = 1; u[idx] = 1;
-                this.addA(idx - 1); this.addA(idx);
-                return;
-            }
-        }
-        // 3. Soak into dry sand below -> wet sand, water consumed.
+        // 2. Soak into dry sand below -> wet sand, water consumed.
         if (below >= 0 && g[below] === MAT.SAND) {
             g[below] = MAT.WET_SAND; g[idx] = MAT.EMPTY;
             u[below] = 1; u[idx] = 1;
             this.addA(below); this.addA(idx);
+            return;
         }
+
+        // 3. Blocked below -> spread sideways into empty (try both directions).
+        if (this.waterSide(idx, x, W)) return;
+
+        // 4. Sideways blocked -> flow diagonally downhill into empty.
+        if (this.waterDownhill(idx, below, x, W)) return;
+
+        // Settled water — stays active so pressure from above can push it.
+        this.addA(idx);
     }
 
+    waterSide(idx, x, W) {
+        const g = this.grid, u = this.upd;
+        const left = x > 0 ? idx - 1 : -1;
+        const right = x < W - 1 ? idx + 1 : -1;
+        if (left >= 0 && g[left] === MAT.EMPTY) {
+            g[left] = MAT.WATER; g[idx] = MAT.EMPTY;
+            u[left] = 1;
+            this.addA(left); this.addA(idx);
+            return true;
+        }
+        if (right >= 0 && g[right] === MAT.EMPTY) {
+            g[right] = MAT.WATER; g[idx] = MAT.EMPTY;
+            u[right] = 1;
+            this.addA(right); this.addA(idx);
+            return true;
+        }
+        return false;
+    }
+
+    waterDownhill(idx, below, x, W) {
+        const g = this.grid, u = this.upd;
+        const dl = below >= 0 && x > 0 ? below - 1 : -1;
+        const dr = below >= 0 && x < W - 1 ? below + 1 : -1;
+        if (dl >= 0 && g[dl] === MAT.EMPTY) {
+            g[dl] = MAT.WATER; g[idx] = MAT.EMPTY;
+            u[dl] = 1;
+            this.addA(dl); this.addA(idx);
+            return true;
+        }
+        if (dr >= 0 && g[dr] === MAT.EMPTY) {
+            g[dr] = MAT.WATER; g[idx] = MAT.EMPTY;
+            u[dr] = 1;
+            this.addA(dr); this.addA(idx);
+            return true;
+        }
+        return false;
+    }
+
+    /* ---------------- SAND / WET_SAND ---------------- */
     stepGrain(idx) {
         const W = this.W, H = this.H, g = this.grid, u = this.upd;
         const x = idx % W, y = (idx / W) | 0;
         const t = g[idx];
         const below = y + 1 < H ? idx + W : -1;
-
-        u[idx] = 1;
 
         // 1. Fall down into empty.
         if (below >= 0 && g[below] === MAT.EMPTY) {
@@ -192,7 +213,7 @@ class PhysicsEngine {
             this.addA(below); this.addA(idx);
             return;
         }
-        // 3. Diagonal down-left / down-right into empty (random order).
+        // 3. Diagonal down-left / down-right into empty (random order, no bias).
         const dir = frand() < 0.5 ? -1 : 1;
         const d1 = (x + dir >= 0 && x + dir < W && below >= 0) ? below + dir : -1;
         const d2 = (x - dir >= 0 && x - dir < W && below >= 0) ? below - dir : -1;
