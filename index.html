@@ -7,29 +7,20 @@
     <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-    <canvas id="simCanvas"></canvas>
+    <canvas id="simCanvas" title="Drag to pour. Right-drag / Alt-drag to erase."></canvas>
 
     <div id="ui-left">
-        <input type="checkbox" id="sandChk" checked> Sand <input type="range" id="sandSizeSlider" min="0" max="200" value="200">
-        <input type="checkbox" id="waterChk"> Water <input type="range" id="waterSizeSlider" min="0" max="200" value="100">
-        <div id="spawnInfo">Spawn: 0</div>
-        <button id="clearBtn">Clear All</button>
+        <label><input type="checkbox" id="sandChk" checked> Sand</label>
+        <input type="range" id="sandSizeSlider" min="0" max="200" value="200" title="Sand brush size">
+        <label><input type="checkbox" id="waterChk"> Water</label>
+        <input type="range" id="waterSizeSlider" min="0" max="200" value="100" title="Water brush size">
+        <span id="spawnInfo">Brush sand 200 / water 100</span>
+        <button id="clearBtn" type="button">Clear All</button>
     </div>
 
     <div id="ui-right">
         <label><input type="checkbox" id="stuffChk"> Stats</label>
-        <div id="stats">FPS: 0
-Frame: 0ms
-TPS: 0
-Active: 0
-Up: 0 rows
-Renderer: ?
-Sand: 0
-Water: 0
-Wet Sand: 0
-Total: 0
-Empty: 0
-Grid: 0x0</div>
+        <div id="stats"></div>
     </div>
 
     <script type="module" src="js/main.js"></script>
