@@ -1,4 +1,3 @@
-// Main thread: input, worker messaging, and WebGL2 (with Canvas2D fallback) rendering.
 const $ = id => document.getElementById(id);
 const statsBox = $('stats'), statsToggle = $('stuffChk');
 const sandBox = $('sandChk'), waterBox = $('waterChk');
@@ -9,12 +8,12 @@ let sandSize = +sandSlider.value, waterSize = +waterSlider.value;
 let painting = false, erasing = false, hasLast = false;
 let mouseX = 0, mouseY = 0, lastX = 0, lastY = 0;
 let worker = null, incoming = null, needDraw = true;
-let activeCount = 0, ticksPerSecond = 0, cellCounts = [0, 0, 0, 0], updatedRows = 0;
+let activeCount = 0, ticksPerSecond = 0, cellCounts = [0, 0, 0, 0];
+let rect = null;
 
-const brushRadius = v => Math.max(1, Math.round(v / 10));
+const brushRadius = v => Math.max(1, (v / 10 + 0.5) | 0);
 
-// --- WebGL2 renderer ---------------------------------------------------------
-let gl = null, program = null, texture = null, vao = null, uRes = null;
+let gl = null, texture = null, uRes = null;
 
 function compile(type, src) {
     const s = gl.createShader(type);
@@ -73,7 +72,7 @@ function initGL() {
         }`);
     if (!vs || !fs) return false;
 
-    program = gl.createProgram();
+    const program = gl.createProgram();
     gl.attachShader(program, vs);
     gl.attachShader(program, fs);
     gl.linkProgram(program);
@@ -84,14 +83,12 @@ function initGL() {
     gl.useProgram(program);
     gl.uniform1i(gl.getUniformLocation(program, 'u_grid'), 0);
     uRes = gl.getUniformLocation(program, 'u_res');
-    vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
+    gl.bindVertexArray(gl.createVertexArray());
     texture = gl.createTexture();
     resizeGL();
     return true;
 }
 
-// --- Canvas2D fallback -------------------------------------------------------
 const COLORS32 = new Uint32Array([0xFFFFFFFF, 0xFF73B2D1, 0xFFF5A64D, 0xFF406B8C]);
 let ctx2d = null, imageData = null, img32 = null;
 
@@ -111,7 +108,6 @@ function sizeFallback() {
     ctx2d.putImageData(imageData, 0, 0);
 }
 
-// --- Worker messaging --------------------------------------------------------
 function paint() {
     if (!worker) return;
     const x0 = hasLast ? lastX : mouseX, y0 = hasLast ? lastY : mouseY;
@@ -136,17 +132,15 @@ function initWorker() {
     worker.postMessage({ type: 'init', w: canvas.width, h: canvas.height });
 }
 
-// --- Input & resize ----------------------------------------------------------
 function toGrid(clientX, clientY) {
-    const r = canvas.getBoundingClientRect();
-    return [
-        Math.floor((clientX - r.left) * canvas.width / r.width),
-        Math.floor((clientY - r.top) * canvas.height / r.height),
-    ];
+    if (!rect) rect = canvas.getBoundingClientRect();
+    mouseX = ((clientX - rect.left) * canvas.width / rect.width) | 0;
+    mouseY = ((clientY - rect.top) * canvas.height / rect.height) | 0;
 }
 
 function applySize() {
     const w = Math.max(64, window.innerWidth), h = Math.max(64, window.innerHeight);
+    rect = null;
     if (w === canvas.width && h === canvas.height) return;
     canvas.width = w; canvas.height = h;
     incoming = null;
@@ -159,13 +153,13 @@ function setupEvents() {
     canvas.addEventListener('pointerdown', e => {
         painting = true;
         erasing = e.button === 2 || e.altKey;
-        [mouseX, mouseY] = toGrid(e.clientX, e.clientY);
+        toGrid(e.clientX, e.clientY);
         hasLast = false;
         canvas.setPointerCapture(e.pointerId);
         paint();
         e.preventDefault();
     });
-    canvas.addEventListener('pointermove', e => { if (painting) [mouseX, mouseY] = toGrid(e.clientX, e.clientY); });
+    canvas.addEventListener('pointermove', e => { if (painting) toGrid(e.clientX, e.clientY); });
     const stop = () => { painting = false; hasLast = false; };
     canvas.addEventListener('pointerup', stop);
     canvas.addEventListener('pointercancel', stop);
@@ -183,7 +177,6 @@ function setupEvents() {
     window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(applySize, 200); });
 }
 
-// --- Render loop & stats -----------------------------------------------------
 let framesCounted = 0, framesTimer = performance.now();
 
 function frame() {
@@ -194,7 +187,6 @@ function frame() {
         const { buf, w, h, y0, rows } = incoming;
         incoming = null;
         if (w === canvas.width && h === canvas.height) {
-            updatedRows = rows;
             const view = new Uint8Array(buf, 0, rows * w);
             if (gl) {
                 gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, w, rows, gl.RED_INTEGER, gl.UNSIGNED_BYTE, view);
@@ -233,7 +225,6 @@ Total ${total}
 Grid ${canvas.width}x${canvas.height}`;
 }, 500);
 
-// --- Init --------------------------------------------------------------------
 canvas.width = Math.max(64, window.innerWidth);
 canvas.height = Math.max(64, window.innerHeight);
 let ok = false;
