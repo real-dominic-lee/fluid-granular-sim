@@ -1,6 +1,6 @@
 // Main thread: input, worker messaging, and WebGL2 (with Canvas2D fallback) rendering.
 const $ = id => document.getElementById(id);
-const statsBox = $('stats'), statsToggle = $('stuffChk'), brushInfo = $('spawnInfo');
+const statsBox = $('stats'), statsToggle = $('stuffChk');
 const sandBox = $('sandChk'), waterBox = $('waterChk');
 const sandSlider = $('sandSizeSlider'), waterSlider = $('waterSizeSlider');
 
@@ -145,8 +145,6 @@ function toGrid(clientX, clientY) {
     ];
 }
 
-const showBrushSizes = () => { brushInfo.textContent = `Brush sand ${sandSize} / water ${waterSize}`; };
-
 function applySize() {
     const w = Math.max(64, window.innerWidth), h = Math.max(64, window.innerHeight);
     if (w === canvas.width && h === canvas.height) return;
@@ -177,8 +175,8 @@ function setupEvents() {
     document.addEventListener('visibilitychange', () => { if (!document.hidden) needDraw = true; });
 
     $('clearBtn').onclick = () => worker?.postMessage({ type: 'clear' });
-    sandSlider.oninput = e => { sandSize = +e.target.value; showBrushSizes(); };
-    waterSlider.oninput = e => { waterSize = +e.target.value; showBrushSizes(); };
+    sandSlider.oninput = e => { sandSize = +e.target.value; };
+    waterSlider.oninput = e => { waterSize = +e.target.value; };
     statsToggle.onchange = () => { statsBox.style.display = statsToggle.checked ? 'block' : 'none'; };
 
     let timer = null;
@@ -226,18 +224,13 @@ setInterval(() => {
     if (!statsToggle.checked) return;
     const total = cellCounts[1] + cellCounts[2] + cellCounts[3];
     statsBox.textContent =
-`FPS: ${fps}
-TPS: ${ticksPerSecond}
-Active cells: ${activeCount}
-Updated rows: ${updatedRows}
-Renderer: ${gl ? 'GPU' : 'Canvas 2D'}
-Sand: ${cellCounts[1]}
-Water: ${cellCounts[2]}
-Wet sand: ${cellCounts[3]}
-Total: ${total}
-Empty: ${canvas.width * canvas.height - total}
-${brushInfo.textContent}
-Grid: ${canvas.width}x${canvas.height}`;
+`FPS ${fps} | TPS ${ticksPerSecond}
+Active ${activeCount}
+Sand ${cellCounts[1]}
+Water ${cellCounts[2]}
+Wet ${cellCounts[3]}
+Total ${total}
+Grid ${canvas.width}x${canvas.height}`;
 }, 500);
 
 // --- Init --------------------------------------------------------------------
@@ -247,6 +240,5 @@ let ok = false;
 try { ok = initGL(); } catch (e) { console.error(e); }
 if (!ok) { gl = null; initFallback(); }
 setupEvents();
-showBrushSizes();
 initWorker();
 requestAnimationFrame(frame);
